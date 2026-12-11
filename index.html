@@ -178,6 +178,8 @@
         <b id="selectedName" style="font-size:13px"></b>
         <label style="display:block;margin-top:7px">Layer</label>
         <select id="selectedLayer"></select>
+        <button class="btn" id="expandPolygon">Expand polygon (freehand)</button>
+        <div class="small" id="expandHelp" style="margin-top:5px">Select a polygon, activate this tool, then drag across other polygons in the same layer to absorb them.</div>
         <button class="btn" id="delete" style="color:#b3261e">Delete polygon</button>
       </div>
 
@@ -200,6 +202,10 @@
 
     <div class="body" id="paneMarkers" style="display:none">
       <b style="font-size:13px">Town markers</b>
+      <div class="row" style="margin-top:7px;align-items:center">
+        <input type="checkbox" id="tmLayerVisible" checked>
+        <label for="tmLayerVisible" style="font-size:12px">Show town marker layer on map</label>
+      </div>
       <div class="small" style="margin-top:3px">Markers are saved into every advance snapshot and published with Publish. Drag a marker on the map to move it.</div>
       <div class="box" style="margin-top:9px">
         <label>Name</label>
@@ -1246,6 +1252,143 @@
     }
 
     // ============================================================
+    // ============ EXPAND SELECTED POLYGON =======================
+    // ============================================================
+    let expandMode = false;
+    let expandPoints = [];
+    let expandPreview = null;
+
+    function stopExpandMode() {
+      if (!expandMode) return;
+      expandMode = false;
+      expandPoints = [];
+      if (expandPreview) { map.removeLayer(expandPreview); expandPreview = null; }
+      map.off("mousedown", expandDown);
+      map.off("mousemove", expandMove);
+      window.removeEventListener("mouseup", expandUp);
+      document.removeEventListener("keydown", expandKeydown);
+      map.dragging.enable();
+      map.getContainer().style.cursor = "";
+      $("expandPolygon").classList.remove("freehand-active");
+      $("expandPolygon").textContent = "Expand polygon (freehand)";
+    }
+
+    function expandKeydown(event) {
+      if (event.key === "Escape") stopExpandMode();
+    }
+
+    function startExpandMode() {
+      if (!selected || !selected._layer || selected._layer === TOWNS_ID) {
+        setStatus("Select a polygon first. Town lines cannot be expanded.");
+        return;
+      }
+      if (drawing || freehandDrawing || eraserActive || window.polradAdvanceDrawing || window.polradAdvanceFocusDrawing) {
+        setStatus("Stop the current drawing tool first.");
+        return;
+      }
+      expandMode = true;
+      expandPoints = [];
+      map.dragging.disable();
+      map.getContainer().style.cursor = "crosshair";
+      map.on("mousedown", expandDown);
+      map.on("mousemove", expandMove);
+      window.addEventListener("mouseup", expandUp);
+      document.addEventListener("keydown", expandKeydown);
+      $("expandPolygon").classList.add("freehand-active");
+      $("expandPolygon").textContent = "✓ Expanding — drag across polygons";
+      setStatus("Drag across polygons in the selected layer. Release to absorb every polygon crossed. Press Esc to cancel.");
+    }
+
+    function expandDown(event) {
+      if (!expandMode || !selected) return;
+      if (event.originalEvent && event.originalEvent.button !== 0) return;
+      expandPoints = [event.latlng];
+      if (expandPreview) map.removeLayer(expandPreview);
+      expandPreview = L.polyline(expandPoints, {
+        color: "#00bcd4", weight: 7, opacity: 0.8, lineCap: "round",
+        interactive: false, pane: "frontlinePane"
+      }).addTo(map);
+      if (event.originalEvent) L.DomEvent.stop(event.originalEvent);
+    }
+
+    function expandMove(event) {
+      if (!expandMode || !expandPoints.length) return;
+      const prev = map.latLngToContainerPoint(expandPoints[expandPoints.length - 1]);
+      const cur = map.latLngToContainerPoint(event.latlng);
+      if (prev.distanceTo(cur) < 4) return;
+      expandPoints.push(event.latlng);
+      if (expandPreview) expandPreview.setLatLngs(expandPoints);
+    }
+
+    function expandUp() {
+      if (!expandMode || !expandPoints.length) return;
+      const points = expandPoints.slice();
+      expandPoints = [];
+      if (expandPreview) { map.removeLayer(expandPreview); expandPreview = null; }
+      if (!selected || points.length < 2) {
+        setStatus("Draw a longer stroke across the polygons you want to absorb.");
+        return;
+      }
+
+      const target = selected;
+      const group = groups[target._layer];
+      if (!group || !group.hasLayer(target)) { setStatus("The selected polygon is no longer available."); return; }
+
+      try {
+        const line = turf.lineString(points.map(p => [p.lng, p.lat]));
+        const p0 = map.containerPointToLatLng(L.point(0, 0));
+        const p8 = map.containerPointToLatLng(L.point(8, 0));
+        const radiusKm = Math.max(0.01, map.distance(p0, p8) / 1000);
+        const corridor = turf.buffer(line, radiusKm, { units: "kilometers", steps: 4 });
+        if (!corridor) throw new Error("Could not create the freehand selection area.");
+
+        const candidates = group.getLayers().filter(function(layer) {
+          if (layer === target) return false;
+          const geom = layer.toGeoJSON();
+          if (!geom || !geom.geometry || !/Polygon|MultiPolygon/.test(geom.geometry.type)) return false;
+          try { return turf.booleanIntersects(corridor, geom); } catch (e) {
+            try { return !!turf.intersect(turf.featureCollection([corridor, geom])); } catch (e2) { return false; }
+          }
+        });
+
+        if (!candidates.length) {
+          setStatus("No other polygons in this layer were crossed. Other layers are intentionally ignored.");
+          return;
+        }
+
+        const features = [target].concat(candidates).map(function(layer) {
+          const f = layer.toGeoJSON();
+          f.properties = Object.assign({}, layer.feature && layer.feature.properties || {});
+          return f;
+        });
+        const merged = robustUnion(features);
+        if (!merged || !merged.geometry) throw new Error("The crossed polygons could not be merged. Try a simpler stroke.");
+
+        const keepName = polygonName(target);
+        merged.properties = Object.assign({}, target.feature && target.feature.properties || {}, merged.properties || {});
+        merged.properties.Name = keepName;
+        const geometry = merged.geometry;
+        const level = geometry.type === "MultiPolygon" ? 2 : 1;
+
+        candidates.forEach(layer => group.removeLayer(layer));
+        target.setLatLngs(L.GeoJSON.coordsToLatLngs(geometry.coordinates, level));
+        target.feature = merged;
+        target.feature.properties.Name = keepName;
+        target.redraw();
+        applyStyle(target, true);
+        select(target);
+        normalizeControlTerritoryOverlaps();
+        saveHistory();
+        renderSidebar();
+        updatePointCount();
+        setStatus("Expanded the selected polygon by absorbing " + candidates.length + " polygon(s) from the same layer.");
+      } catch (error) {
+        console.error("Polygon expansion failed:", error);
+        setStatus(error.message || "Polygon expansion failed.");
+      }
+    }
+
+    // ============================================================
     // ============ FREEHAND DRAWING ==============================
     // ============================================================
     let freehandDrawing = false;
@@ -1255,6 +1398,7 @@
 
     function freehandKeydown(event) {
       if (event.key === "Escape") {
+        if (expandMode) { stopExpandMode(); return; }
         if (eraserDrawing) { cancelEraserStroke(); return; }
         if (eraserActive) { setEraserActive(false); return; }
         if (freehandDrawing) { stopFreehandDrawing(); return; }
@@ -2116,6 +2260,7 @@
     $("password").onkeydown = function(event) { if (event.key === "Enter") login(); };
     $("draw").onclick = startDrawing;
     $("drawFreehand").onclick = function () { if (freehandDrawing) stopFreehandDrawing(); else startFreehandDrawing(null); };
+    $("expandPolygon").onclick = function () { if (expandMode) stopExpandMode(); else startExpandMode(); };
     $("eraserFreehand").onclick = toggleEraser;
     $("fixOverlaps").onclick = function () { fixOverlapsInLayer($("drawLayer").value); };
 
@@ -2207,6 +2352,7 @@
   var SHAPES = [["circle", "● Town"], ["square", "■ City"], ["star", "★ Major"]];
   var markers = [], objs = {}, layer = null;
   var loaded = false, baseline = "", uid = 0, placing = false, listening = false;
+  var layerVisible = true;
 
   function g(id) { return document.getElementById(id); }
   function status(t) { var s = g("tmStatus"); if (s) s.textContent = t; }
@@ -2226,8 +2372,22 @@
     }) };
   }
   function ensureLayer() {
-    if (!layer && typeof map !== "undefined" && map) layer = L.layerGroup().addTo(map);
+    if (!layer && typeof map !== "undefined" && map) {
+      layer = L.layerGroup();
+      if (layerVisible) layer.addTo(map);
+    }
     return layer;
+  }
+  function setVisible(visible) {
+    layerVisible = !!visible;
+    try { localStorage.setItem("polrad_editor_town_markers_visible", layerVisible ? "1" : "0"); } catch (e) {}
+    if (ensureLayer()) {
+      if (layerVisible && !map.hasLayer(layer)) layer.addTo(map);
+      if (!layerVisible && map.hasLayer(layer)) map.removeLayer(layer);
+    }
+    var control = g("tmLayerVisible");
+    if (control) control.checked = layerVisible;
+    status(layerVisible ? "Town marker layer visible." : "Town marker layer hidden. Markers remain saved.");
   }
   function starUrl(color) {
     var svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='18' height='18'><polygon points='12,1 15.09,8.26 22.9,9.27 17.18,14.14 18.82,21.77 12,17.77 5.18,21.77 6.82,14.14 1.1,9.27 8.91,8.26' fill='" + HEX[color] + "' stroke='#fff' stroke-width='1.4' stroke-linejoin='round'/></svg>";
@@ -2274,6 +2434,8 @@
     loaded = true;
     baseline = hash();
     redrawAll();
+    var visibilityControl = g("tmLayerVisible");
+    if (visibilityControl) visibilityControl.checked = layerVisible;
   }
   function mkSelect(opts, val) {
     var s = document.createElement("select");
@@ -2378,7 +2540,13 @@
   }
   function commit() { baseline = hash(); }
   function init() {
+    try { layerVisible = localStorage.getItem("polrad_editor_town_markers_visible") !== "0"; } catch (e) { layerVisible = true; }
     ensureLayer();
+    var visibilityControl = g("tmLayerVisible");
+    if (visibilityControl) {
+      visibilityControl.checked = layerVisible;
+      visibilityControl.onchange = function () { setVisible(this.checked); };
+    }
     if (!listening) {
       listening = true;
       map.getContainer().addEventListener("click", mapClick, true);
@@ -2389,7 +2557,7 @@
     }
     if (!loaded) loadFile(); else renderList();
   }
-  window.polradTM = { init: init, fromState: fromState, toFC: toFC, isLoaded: function () { return loaded; }, check: check, commit: commit };
+  window.polradTM = { init: init, fromState: fromState, toFC: toFC, isLoaded: function () { return loaded; }, check: check, commit: commit, setVisible: setVisible };
 })();
   </script>
 
